@@ -91,9 +91,16 @@ python3 team.py run "<задача>"             # новый прогон; пр
 pip install -r requirements.txt
 ```
 
-Токен и чат — через env, иначе через `run/telegram.json` (права `600`, каталог в `.gitignore`):
+Токен и чат — из env или `.env`, иначе из `run/telegram.json` (права `600`, каталог в `.gitignore`).
+Файл `.env` в корне проекта подхватывается автоматически (`envload.py`, stdlib-only);
+переменные, уже заданные в шелле, имеют приоритет над `.env`:
 
 ```bash
+# .env в корне проекта (в .gitignore)
+TELEGRAM_BOT_TOKEN=123:ABC
+TELEGRAM_ALLOWED_CHAT_ID=123456789
+
+# или разово через шелл:
 export TELEGRAM_BOT_TOKEN="123:ABC"
 export TELEGRAM_ALLOWED_CHAT_ID="123456789"
 # или: echo '{"token":"123:ABC","chat_id":123456789}' > run/telegram.json && chmod 600 run/telegram.json
@@ -202,6 +209,7 @@ prompts/                 промпты ролей/фаз и секретаря
 team.py                  оркестратор: HTTP-клиент, машина состояний, CLI
 team_agent.py            бэкенд инструмента team
 team_db.py               состояние (sqlite): сессии, фазы, задачи, вопросы, события
+envload.py               загрузка PROJECT/.env в окружение (stdlib-only)
 run_control.py           старт/отмена/проверка активного прогона
 tg_bot.py                Telegram-бот (aiogram 3): команды, кнопки, прогресс, секретарь
 assistant_agent.py       бэкенд инструмента assistant

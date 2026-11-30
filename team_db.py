@@ -12,6 +12,12 @@ import sqlite3
 import time
 from pathlib import Path
 
+import envload
+
+# Every entry point imports this module, so loading .env here makes the secrets
+# visible to the bot, the orchestrator and the tools via a single import.
+envload.load()
+
 ROLES = ("controller", "researcher", "developer", "tester")
 PHASES = ("plan", "build")
 SUPERVISOR = {
@@ -223,6 +229,11 @@ def mark_routed(conn: sqlite3.Connection, role: str, phase: str) -> None:
 def is_routed(conn: sqlite3.Connection, role: str, phase: str) -> bool:
     row = conn.execute("SELECT routed_phase FROM sessions WHERE role=?", (role,)).fetchone()
     return bool(row and row["routed_phase"] == phase)
+
+
+def clear_routed(conn: sqlite3.Connection, role: str) -> None:
+    conn.execute("UPDATE sessions SET routed_phase=NULL WHERE role=?", (role,))
+    conn.commit()
 
 
 # ------------------------------------------------------------------------- events

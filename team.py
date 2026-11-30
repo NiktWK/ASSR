@@ -847,8 +847,17 @@ class Orchestrator:
                 "результат этой фазы уже маршрутизирован"
             )
             return
+        # Mark the phase as routed only after the hand-off succeeded. A stall,
+        # crash or hard kill inside send() must leave the flag clear, otherwise
+        # the resumed run would skip this submit and wait forever.
+        try:
+            self._route_submit(role, phase, content, task_id)
+        except BaseException:
+            team_db.clear_routed(self.conn, role)
+            raise
         team_db.mark_routed(self.conn, role, phase)
 
+    def _route_submit(self, role: str, phase: str, content: str, task_id) -> None:
         if role == "controller" and phase == "plan":
             team_db.set_meta(self.conn, "controller_plan", content)
             qid = team_db.new_question(

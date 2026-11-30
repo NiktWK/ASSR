@@ -243,6 +243,26 @@ class FullFlowTest(BaseTeamTest):
         self.assertEqual(len(self.open_human_questions()), 1)
         self.assertEqual(len(self.fake.calls), 0)
 
+    def test_failed_handoff_keeps_submit_routable(self) -> None:
+        task_id = self.make_task("developer", "цель", "plan_review")
+        payload = {"phase": "plan", "content": "план", "task_id": task_id}
+        with mock.patch.object(self.fake, "prompt", side_effect=team.OpenCodeError("сбой")):
+            with mock.patch("team.time.sleep", lambda *_: None):
+                with self.assertRaises(team.OpenCodeError):
+                    self.feed("developer", "submit", payload)
+        conn = team_db.connect(self.db)
+        try:
+            self.assertFalse(team_db.is_routed(conn, "developer", "plan"))
+        finally:
+            conn.close()
+        self.feed("developer", "submit", payload)
+        self.assertEqual(self.last_agent(), "researcher-build")
+        conn = team_db.connect(self.db)
+        try:
+            self.assertTrue(team_db.is_routed(conn, "developer", "plan"))
+        finally:
+            conn.close()
+
     def test_next_step_prompt_skipped_when_already_submitted(self) -> None:
         conn = team_db.connect(self.db)
         team_db.set_phase(conn, "controller", "build")

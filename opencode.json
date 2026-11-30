@@ -1,10 +1,20 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "permission": {
+    "read": {
+      "*.env": "deny",
+      "*.env.*": "deny"
+    },
+    "edit": {
+      "*.env": "deny",
+      "*.env.*": "deny"
+    }
+  },
   "agent": {
     "controller-plan": {
       "mode": "primary",
       "description": "Контролёр: директива и критерии (PLAN)",
-      "model": "anymodel/glm-5.3",
+      "model": "anymodel/ds/deepseek-v4.1-flash",
       "prompt": "{file:./prompts/controller-plan.md}",
       "permission": {
         "*": "deny",
@@ -12,7 +22,11 @@
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "controller-build": {
@@ -26,7 +40,11 @@
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "researcher-plan": {
@@ -42,6 +60,10 @@
         "list": "allow",
         "webfetch": "allow",
         "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        },
         "bash": {
           "*": "deny",
           "python3 tools/websearch.py *": "allow",
@@ -52,7 +74,7 @@
     "researcher-build": {
       "mode": "primary",
       "description": "Исследователь: координация разработчика и тестировщика (BUILD)",
-      "model": "anymodel/glm-5.3",
+      "model": "anymodel/ds/deepseek-v4.1-flash",
       "prompt": "{file:./prompts/researcher-build.md}",
       "permission": {
         "*": "deny",
@@ -62,6 +84,10 @@
         "list": "allow",
         "webfetch": "allow",
         "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        },
         "bash": {
           "*": "deny",
           "python3 tools/websearch.py *": "allow",
@@ -72,7 +98,7 @@
     "developer-plan": {
       "mode": "primary",
       "description": "Разработчик: план реализации (PLAN)",
-      "model": "anymodel/glm-5.3",
+      "model": "anymodel/ds/deepseek-v4.1-flash",
       "prompt": "{file:./prompts/developer-plan.md}",
       "permission": {
         "*": "deny",
@@ -80,7 +106,11 @@
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "developer-build": {
@@ -101,13 +131,17 @@
           "./workspace/**": "allow"
         },
         "bash": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "tester-plan": {
       "mode": "primary",
       "description": "Тестировщик: план проверки по существу (PLAN)",
-      "model": "anymodel/glm-5.3-flash",
+      "model": "anymodel/ds/deepseek-v4.1-flash",
       "prompt": "{file:./prompts/tester-plan.md}",
       "permission": {
         "*": "deny",
@@ -115,7 +149,11 @@
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "tester-build": {
@@ -136,7 +174,11 @@
           "./workspace/**": "allow"
         },
         "bash": "allow",
-        "team": "allow"
+        "team": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     },
     "secretary": {
@@ -156,7 +198,11 @@
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "assistant": "allow"
+        "assistant": "allow",
+        "skill": {
+          "*": "deny",
+          "answer-style": "allow"
+        }
       }
     }
   }
