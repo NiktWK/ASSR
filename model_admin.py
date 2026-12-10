@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import settings
 import team
 
 PROJECT = Path(__file__).resolve().parent
@@ -38,6 +39,46 @@ def expand_targets(target: str) -> list[str] | None:
     if target in ("all", "*"):
         return list(ALL_MODEL_TARGETS)
     return None
+
+
+def expand_fallback_targets(target: str) -> list[str] | None:
+    """Fallback targets: ``global``, role shorthand, profile or ``all``.
+
+    Only the eight team profiles are eligible; ``secretary`` has no phases.
+    """
+    target = (target or "").strip().lower()
+    if target in ("global", "default", "общая", "по-умолчанию", "поумолчанию"):
+        return ["global"]
+    if target in ("all", "*"):
+        return list(ROLE_PROFILES)
+    if target in SHORT_ROLES:
+        return [f"{target}-plan", f"{target}-build"]
+    if target in ROLE_PROFILES:
+        return [target]
+    return None
+
+
+def fallback_text() -> str:
+    global_model = settings.fallback_model()
+    after = settings.fallback_after()
+    overrides = settings.fallback_overrides()
+    lines = [
+        "Запасные модели (переход на текущий ход при ошибке или простое):",
+        f"  общая: {global_model or 'не задана'}",
+        f"  порог простоя: {after} с",
+        "  по профилям:",
+    ]
+    for profile in ROLE_PROFILES:
+        if profile in overrides:
+            value = overrides[profile]
+            lines.append(f"    {profile:<18} {value or 'выключена'}")
+        else:
+            lines.append(f"    {profile:<18} {'(общая)' if global_model else '—'}")
+    lines.append(
+        "Задать: /fallbackset <global|роль|профиль|all> <provider/model> [секунды] "
+        "(или assistant setfallback)."
+    )
+    return "\n".join(lines)
 
 
 def config_models() -> dict[str, str]:

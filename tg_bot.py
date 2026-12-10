@@ -11,15 +11,18 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
+from html import escape as html_escape
 from pathlib import Path
 from urllib.request import urlopen
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -43,6 +46,7 @@ CONFIG_FILE = RUN_DIR / "telegram.json"
 LOG_FILE = RUN_DIR / "bot.log"
 
 MAX_LEN = 4000
+HTML_SPLIT = 3000  # headroom for HTML tags on top of the Telegram 4096 limit
 ROLE_RU = {
     "controller": "контролёр",
     "researcher": "исследователь",
@@ -142,6 +146,86 @@ def split_text(text: str, limit: int = MAX_LEN) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+def md_to_html(text: str) -> str:
+    """Convert common Markdown to the HTML subset Telegram renders.
+
+    Underscores are intentionally left alone so identifiers such as
+    ``report_for_human.md`` are not mangled into italics. Code spans and fenced
+    blocks are protected from the other rules via placeholders.
+    """
+    if not text:
+        return ""
+    t = html_escape(text, quote=False)
+    stash: list[str] = []
+
+    def keep(fragment: str) -> str:
+        stash.append(fragment)
+        return f"\x00{len(stash) - 1}\x00"
+
+    t = re.sub(
+        r"```[^\n`]*\n(.*?)```",
+        lambda m: keep("<pre>" + m.group(1).rstrip("\n") + "</pre>"),
+        t,
+        flags=re.S,
+    )
+    t = re.sub(r"`([^`\n]+)`", lambda m: keep("<code>" + m.group(1) + "</code>"), t)
+    t = re.sub(
+        r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)",
+        lambda m: keep(
+            '<a href="' + m.group(2).replace('"', "&quot;") + '">' + m.group(1) + "</a>"
+        ),
+        t,
+    )
+    t = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", t)
+    # protect glob-style "**" (e.g. **/workspace/**, **/*.py) from bold conversion
+    t = re.sub(r"(?:(?<=/)\*\*|\*\*(?=/))", lambda m: keep("**"), t)
+    # bold (**...**)
+    t = re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"(?m)^(\s*)[-*+]\s+", r"\1• ", t)
+    t = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", t)
+    t = re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", t)
+    t = re.sub(r"(?m)^&gt;\s?(.*)$", r"<blockquote>\1</blockquote>", t)
+
+    for index, fragment in enumerate(stash):
+        t = t.replace(f"\x00{index}\x00", fragment)
+    # never leak placeholder bytes if a fragment was not restored
+    t = re.sub(r"\x00\d+\x00", "", t).replace("\x00", "")
+    return t
+
+
+async def _deliver(send, text: str, **kwargs):
+    """Send text with Telegram HTML, splitting and falling back to plain text.
+
+    Returns the sent message of the last chunk (useful for reply tracking).
+    """
+    sent = None
+    for chunk in split_text(text, HTML_SPLIT):
+        try:
+            sent = await send(md_to_html(chunk), parse_mode="HTML", **kwargs)
+        except TelegramBadRequest as exc:
+            logging.warning("Telegram rejected HTML (%s); sending plain text", exc)
+            sent = await send(chunk, **kwargs)
+    return sent
+
+
+async def answer_md(message: Message, text: str, **kwargs):
+    """Answer the incoming message with Markdown formatting (plain-text fallback)."""
+
+    async def send(payload: str, **extra):
+        return await message.answer(payload, **extra)
+
+    return await _deliver(send, text, **kwargs)
+
+
+async def send_md(bot: Bot, chat_id: int, text: str, **kwargs):
+    """Send a chat message with Markdown formatting (plain-text fallback)."""
+
+    async def send(payload: str, **extra):
+        return await bot.send_message(chat_id, payload, **extra)
+
+    return await _deliver(send, text, **kwargs)
 
 
 # --------------------------------------------------------------------- db helpers
@@ -370,7 +454,7 @@ def prepare_secretary() -> str:
 
 async def ask_secretary(message: Message, text: str) -> None:
     if APPLY["restarting"]:
-        await message.answer("Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
+        await answer_md(message, "Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
         return
     async with secretary_lock:
         await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -391,8 +475,7 @@ async def ask_secretary(message: Message, text: str) -> None:
         except Exception as exc:  # noqa: BLE001 - report to the operator
             logging.exception("secretary failed")
             reply = f"Ошибка секретаря: {exc}"
-    for chunk in split_text(reply):
-        await message.answer(chunk)
+    await answer_md(message, reply)
 
 
 # --------------------------------------------------------------- context compaction
@@ -527,6 +610,10 @@ def models_text() -> str:
     return "\n".join(lines)
 
 
+def fallback_text() -> str:
+    return model_admin.fallback_text()
+
+
 def _sessions_quiescent() -> bool:
     if not team_db.db_path().exists():
         return True
@@ -630,7 +717,7 @@ async def apply_worker(bot: Bot, chat_id: int) -> None:
             # the turn and crashes the orchestrator. Wait until the run finishes.
             APPLY["dirty"] = True
             if not notified:
-                await bot.send_message(
+                await send_md(bot,
                     chat_id,
                     "⏳ Правка затрагивает инструменты — сервер нельзя трогать на ходу. "
                     "Применю после завершения прогона.",
@@ -640,7 +727,7 @@ async def apply_worker(bot: Bot, chat_id: int) -> None:
             continue
         if action == "per_turn":
             clear_pending()
-            await bot.send_message(
+            await send_md(bot,
                 chat_id,
                 "✅ Модели из конфига применятся со следующего хода агентов (без перезапуска).",
             )
@@ -664,7 +751,7 @@ async def apply_worker(bot: Bot, chat_id: int) -> None:
             APPLY["restarting"] = False
         if ok:
             clear_pending()
-        await bot.send_message(chat_id, ("✅ " if ok else "⚠️ ") + message)
+        await send_md(bot, chat_id, ("✅ " if ok else "⚠️ ") + message)
         notified = False
     APPLY["task"] = None
 
@@ -692,12 +779,17 @@ def question_keyboard(question) -> InlineKeyboardMarkup | None:
 async def send_question(bot: Bot, chat_id: int, question) -> None:
     header = KIND_RU.get(question["kind"], question["kind"])
     text = f"Вопрос q{question['id']} · {header}\n\n{question['text']}"
-    chunks = split_text(text)
+    chunks = split_text(text, HTML_SPLIT)
     keyboard = question_keyboard(question)
     for index, chunk in enumerate(chunks):
-        sent = await bot.send_message(
-            chat_id, chunk, reply_markup=keyboard if index == len(chunks) - 1 else None
-        )
+        markup = keyboard if index == len(chunks) - 1 else None
+        try:
+            sent = await bot.send_message(
+                chat_id, md_to_html(chunk), parse_mode="HTML", reply_markup=markup
+            )
+        except TelegramBadRequest as exc:
+            logging.warning("Telegram rejected question HTML (%s); sending plain text", exc)
+            sent = await bot.send_message(chat_id, chunk, reply_markup=markup)
         question_messages[sent.message_id] = int(question["id"])
 
 
@@ -723,7 +815,7 @@ class Allowlist(BaseMiddleware):
 
 @router.message(CommandStart())
 async def h_start(message: Message) -> None:
-    await message.answer(
+    await answer_md(message,
         "Команда AutomateML на связи.\n\n"
         "Управление:\n"
         "/newtask <цель> — запустить прогон\n"
@@ -752,23 +844,23 @@ async def h_help(message: Message) -> None:
 @router.message(Command("newtask"))
 async def h_newtask(message: Message, command: CommandObject) -> None:
     if APPLY["restarting"]:
-        await message.answer("Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
+        await answer_md(message, "Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
         return
     task = (command.args or "").strip()
     if not task:
-        await message.answer("Использование: /newtask <цель задачи>")
+        await answer_md(message, "Использование: /newtask <цель задачи>")
         return
     try:
         result = await asyncio.to_thread(run_control.start_run, task)
     except run_control.RunBusy:
-        await message.answer(
+        await answer_md(message,
             "Прогон уже выполняется. Новый не запущен: дождитесь завершения или /cancel."
         )
         return
     except run_control.RunError as exc:
-        await message.answer(f"Не удалось запустить: {exc}")
+        await answer_md(message, f"Не удалось запустить: {exc}")
         return
-    await message.answer(
+    await answer_md(message,
         f"🚀 Запущен новый прогон (pid {result.get('pid')}).\n"
         "Следите за прогрессом здесь; вопросы будут приходить с кнопками."
     )
@@ -777,21 +869,21 @@ async def h_newtask(message: Message, command: CommandObject) -> None:
 @router.message(Command("resume"))
 async def h_resume(message: Message, command: CommandObject) -> None:
     if APPLY["restarting"]:
-        await message.answer("Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
+        await answer_md(message, "Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
         return
     if run_control.is_active():
-        await message.answer("Прогон уже выполняется — продолжать нечего.")
+        await answer_md(message, "Прогон уже выполняется — продолжать нечего.")
         return
     tag = (command.args or "").strip() or None
     try:
         result = await asyncio.to_thread(run_control.resume_run, tag)
     except run_control.RunBusy:
-        await message.answer("Прогон уже выполняется.")
+        await answer_md(message, "Прогон уже выполняется.")
         return
     except run_control.RunError as exc:
-        await message.answer(f"Не удалось продолжить: {exc}")
+        await answer_md(message, f"Не удалось продолжить: {exc}")
         return
-    await message.answer(
+    await answer_md(message,
         f"▶️ Продолжаю сохранённый прогон {result.get('run_tag')} "
         f"(pid {result.get('pid')})."
     )
@@ -800,15 +892,13 @@ async def h_resume(message: Message, command: CommandObject) -> None:
 @router.message(Command("status"))
 async def h_status(message: Message) -> None:
     text = await asyncio.to_thread(status_text)
-    for chunk in split_text(text):
-        await message.answer(chunk)
+    await answer_md(message, text)
 
 
 @router.message(Command("tasks"))
 async def h_tasks(message: Message) -> None:
     text = await asyncio.to_thread(tasks_text)
-    for chunk in split_text(text):
-        await message.answer(chunk)
+    await answer_md(message, text)
 
 
 @router.message(Command("events"))
@@ -819,18 +909,17 @@ async def h_events(message: Message, command: CommandObject) -> None:
         limit = 15
     limit = max(1, min(limit, 50))
     text = await asyncio.to_thread(events_text, limit)
-    for chunk in split_text(text):
-        await message.answer(chunk)
+    await answer_md(message, text)
 
 
 @router.message(Command("questions"))
 async def h_questions(message: Message) -> None:
     rows = await asyncio.to_thread(open_human_questions)
     if rows is None:
-        await message.answer("База состояния сейчас обновляется. Повторите через секунду.")
+        await answer_md(message, "База состояния сейчас обновляется. Повторите через секунду.")
         return
     if not rows:
-        await message.answer("Открытых вопросов нет" if team_db.db_path().exists() else "Активного прогона нет.")
+        await answer_md(message, "Открытых вопросов нет" if team_db.db_path().exists() else "Активного прогона нет.")
         return
     for question in rows:
         await send_question(message.bot, message.chat.id, question)
@@ -841,17 +930,17 @@ async def h_answer(message: Message, command: CommandObject) -> None:
     raw = (command.args or "").strip()
     parts = raw.split(maxsplit=1)
     if len(parts) != 2:
-        await message.answer("Использование: /answer qN <текст>")
+        await answer_md(message, "Использование: /answer qN <текст>")
         return
     qid, text = parts
     ok, text_out = await asyncio.to_thread(answer_human, qid, text)
-    await message.answer(("✅ " if ok else "") + text_out)
+    await answer_md(message, ("✅ " if ok else "") + text_out)
 
 
 @router.message(Command("cancel"))
 async def h_cancel(message: Message) -> None:
     if not await asyncio.to_thread(run_control.is_active):
-        await message.answer("Активного прогона нет.")
+        await answer_md(message, "Активного прогона нет.")
         return
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -861,14 +950,14 @@ async def h_cancel(message: Message) -> None:
             ]
         ]
     )
-    await message.answer("Отменить текущий прогон?", reply_markup=keyboard)
+    await answer_md(message, "Отменить текущий прогон?", reply_markup=keyboard)
 
 
 @router.message(Command("ask"))
 async def h_ask(message: Message, command: CommandObject) -> None:
     text = (command.args or "").strip()
     if not text:
-        await message.answer("Использование: /ask <вопрос секретарю>")
+        await answer_md(message, "Использование: /ask <вопрос секретарю>")
         return
     await ask_secretary(message, text)
 
@@ -876,15 +965,14 @@ async def h_ask(message: Message, command: CommandObject) -> None:
 @router.message(Command("models"))
 async def h_models(message: Message) -> None:
     text = await asyncio.to_thread(models_text)
-    for chunk in split_text(text):
-        await message.answer(chunk)
+    await answer_md(message, text)
 
 
 @router.message(Command("setmodel"))
 async def h_setmodel(message: Message, command: CommandObject) -> None:
     parts = (command.args or "").split()
     if len(parts) != 2:
-        await message.answer(
+        await answer_md(message,
             "Использование: /setmodel <target> <provider/model>\n"
             "target: controller-plan … tester-build, secretary, controller|researcher|developer|tester, all\n"
             "Текущие модели: /models"
@@ -893,20 +981,20 @@ async def h_setmodel(message: Message, command: CommandObject) -> None:
     target, model = parts
     profiles = expand_targets(target)
     if not profiles:
-        await message.answer(f"Неизвестная цель «{target}». Список: /models")
+        await answer_md(message, f"Неизвестная цель «{target}». Список: /models")
         return
     if not team.parse_model_id(model):
-        await message.answer("Модель должна быть в формате provider/model, например anymodel/glm-5.3-flash")
+        await answer_md(message, "Модель должна быть в формате provider/model, например anymodel/glm-5.3-flash")
         return
-    await message.answer("Проверяю модель живым запросом…")
+    await answer_md(message, "Проверяю модель живым запросом…")
     ok, detail = await asyncio.to_thread(live_model_check, model)
     if not ok:
-        await message.answer(f"❌ Модель не принята: {detail}\nКонфиг не изменён.")
+        await answer_md(message, f"❌ Модель не принята: {detail}\nКонфиг не изменён.")
         return
     try:
         await asyncio.to_thread(write_model_config, profiles, model)
     except Exception as exc:  # noqa: BLE001
-        await message.answer(f"❌ Не удалось записать конфиг: {exc}")
+        await answer_md(message, f"❌ Не удалось записать конфиг: {exc}")
         return
     role_profiles = [profile for profile in profiles if profile != SECRETARY_PROFILE]
     lines = [
@@ -921,7 +1009,7 @@ async def h_setmodel(message: Message, command: CommandObject) -> None:
             lines.append("Роли применятся со следующего хода; конфиг перезагружу в безопасном окне.")
         else:
             lines.append("Активного прогона нет — перезагружаю конфиг, чтобы применить везде.")
-    await message.answer("\n".join(lines))
+    await answer_md(message, "\n".join(lines))
     if role_profiles or not active:
         await asyncio.to_thread(mark_pending, profiles, model)
         await schedule_apply(message.bot, message.chat.id)
@@ -930,15 +1018,14 @@ async def h_setmodel(message: Message, command: CommandObject) -> None:
 @router.message(Command("compact"))
 async def h_compact(message: Message) -> None:
     text = await asyncio.to_thread(compact_text)
-    for chunk in split_text(text):
-        await message.answer(chunk)
+    await answer_md(message, text)
 
 
 @router.message(Command("compactset"))
 async def h_compactset(message: Message, command: CommandObject) -> None:
     parts = (command.args or "").split()
     if len(parts) != 2:
-        await message.answer(
+        await answer_md(message,
             "Использование: /compactset <role|all> <N>\n"
             "role: controller|researcher|developer|tester|secretary; "
             "N — токены (0 — выключить). Текущие пороги: /compact"
@@ -948,10 +1035,10 @@ async def h_compactset(message: Message, command: CommandObject) -> None:
     try:
         roles = await asyncio.to_thread(settings.set_compact, target, value)
     except ValueError as exc:
-        await message.answer(f"❌ {exc}")
+        await answer_md(message, f"❌ {exc}")
         return
     thresholds = await asyncio.to_thread(settings.compact_thresholds)
-    await message.answer(
+    await answer_md(message,
         "✅ Порог обновлён: "
         + ", ".join(
             f"{role}={settings.format_tokens(thresholds.get(role, 0))}" for role in roles
@@ -964,16 +1051,105 @@ async def h_compactset(message: Message, command: CommandObject) -> None:
 async def h_compactnow(message: Message, command: CommandObject) -> None:
     role = (command.args or "").strip()
     if not role:
-        await message.answer("Использование: /compactnow <role>")
+        await answer_md(message, "Использование: /compactnow <role>")
         return
-    await message.answer("Сжимаю контекст…")
+    await answer_md(message, "Сжимаю контекст…")
     try:
         text = await asyncio.to_thread(compact_now, role)
     except Exception as exc:  # noqa: BLE001 - report to the operator
         logging.exception("compaction failed")
-        await message.answer(f"❌ Не удалось сжать: {exc}")
+        await answer_md(message, f"❌ Не удалось сжать: {exc}")
         return
-    await message.answer(text)
+    await answer_md(message, text)
+
+
+@router.message(Command("fallback"))
+async def h_fallback(message: Message) -> None:
+    await answer_md(message, fallback_text())
+
+
+@router.message(Command("fallbackset"))
+async def h_fallbackset(message: Message, command: CommandObject) -> None:
+    parts = (command.args or "").split()
+    if not parts:
+        await answer_md(message,
+            "Использование: /fallbackset <global|роль|профиль|all> <provider/model> [секунды]\n"
+            "Примеры: /fallbackset global anymodel/glm-5.3 600\n"
+            "         /fallbackset developer-build anymodel/glm-5.3\n"
+            "Секунды — простой без активности до перехода (30…7200, по умолчанию 600)."
+        )
+        return
+    target = "global"
+    if len(parts) >= 2 and model_admin.expand_fallback_targets(parts[0]):
+        target, model = parts[0], parts[1]
+        after = parts[2] if len(parts) > 2 else None
+    else:
+        if model_admin.expand_fallback_targets(parts[0]):
+            await answer_md(message,
+                "Укажите модель: /fallbackset <global|роль|профиль|all> <provider/model> [секунды]"
+            )
+            return
+        model = parts[0]
+        after = parts[1] if len(parts) > 1 else None
+    profiles = model_admin.expand_fallback_targets(target)
+    if not profiles:
+        await answer_md(message, f"❌ Неизвестная цель «{target}». Список: /fallback")
+        return
+    if not team.parse_model_id(model):
+        await answer_md(message, "Модель должна быть в формате provider/model.")
+        return
+    await answer_md(message, "Проверяю модель живым запросом…")
+    ok, detail = await asyncio.to_thread(live_model_check, model)
+    if not ok:
+        await answer_md(message, f"❌ Модель не принята: {detail}\nНастройка не изменена.")
+        return
+    kwargs = {} if profiles == ["global"] else {"profiles": profiles}
+    try:
+        state = await asyncio.to_thread(settings.set_fallback, model, after, **kwargs)
+    except ValueError as exc:
+        await answer_md(message, f"❌ {exc}")
+        return
+    if profiles == ["global"]:
+        where = "общая"
+    elif profiles == list(model_admin.ROLE_PROFILES):
+        where = "все профили"
+    else:
+        where = ", ".join(profiles)
+    await answer_md(message,
+        f"✅ Запасная модель {model} принята ({detail}) для: {where}.\n"
+        f"Переключение: при ошибке или простое {state['after']} с.\n"
+        "После успешного хода следующий запрос снова идёт на основную модель."
+    )
+
+
+@router.message(Command("fallbackoff"))
+async def h_fallbackoff(message: Message, command: CommandObject) -> None:
+    target = (command.args or "").strip() or "all"
+    profiles = model_admin.expand_fallback_targets(target)
+    if not profiles:
+        await answer_md(message, f"❌ Неизвестная цель «{target}». Список: /fallback")
+        return
+    try:
+        if profiles == ["global"]:
+            await asyncio.to_thread(settings.set_fallback, None)
+        else:
+            if profiles == list(model_admin.ROLE_PROFILES):
+                await asyncio.to_thread(settings.set_fallback, None)
+            await asyncio.to_thread(settings.set_fallback, None, profiles=profiles)
+    except ValueError as exc:
+        await answer_md(message, f"❌ {exc}")
+        return
+    if profiles == ["global"]:
+        text = "Общая запасная модель снята. Профили без своих запасных используют основную."
+    elif profiles == list(model_admin.ROLE_PROFILES):
+        text = "Запасные модели сняты для всех профилей. Используется основная."
+    else:
+        text = (
+            "Свои запасные модели сняты: "
+            + ", ".join(profiles)
+            + ". Эти профили используют общую (если задана), иначе основную."
+        )
+    await answer_md(message, text)
 
 
 @router.callback_query(F.data.startswith("q:"))
@@ -1002,7 +1178,7 @@ async def cb_question(callback: CallbackQuery) -> None:
         else "Напишите ответ ответом (reply) на это сообщение."
     )
     if callback.message:
-        sent = await callback.message.answer(prompt)
+        sent = await answer_md(callback.message, prompt)
         await_reply[sent.message_id] = qid
     await callback.answer()
 
@@ -1031,7 +1207,7 @@ async def h_text(message: Message) -> None:
     if not text:
         return
     if APPLY["restarting"]:
-        await message.answer("Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
+        await answer_md(message, "Сейчас применяю модели (перезапуск сервера). Повторите через несколько секунд.")
         return
     qid = None
     if message.reply_to_message:
@@ -1041,7 +1217,7 @@ async def h_text(message: Message) -> None:
         ok, out = await asyncio.to_thread(answer_human, qid, text)
         if ok:
             await_reply.pop(message.reply_to_message.message_id, None)
-        await message.answer(("✅ " if ok else "") + out)
+        await answer_md(message, ("✅ " if ok else "") + out)
         return
     await ask_secretary(message, text)
 
@@ -1086,7 +1262,7 @@ async def apply_snapshot(bot: Bot, chat_id: int, state: dict, snapshot: dict) ->
 
     if tag and tag != state.get("run_tag"):
         task = (snapshot.get("task") or "").strip()
-        await bot.send_message(
+        await send_md(bot,
             chat_id,
             "🆕 Запущен новый прогон." + (f"\nЗадача: {task[:300]}" if task else ""),
         )
@@ -1101,7 +1277,7 @@ async def apply_snapshot(bot: Bot, chat_id: int, state: dict, snapshot: dict) ->
         line = event_line(event)
         if line:
             try:
-                await bot.send_message(chat_id, line)
+                await send_md(bot, chat_id, line)
             except Exception:  # noqa: BLE001
                 logging.exception("failed to send event line")
         state["last_event_id"] = int(event["id"])
@@ -1119,14 +1295,14 @@ async def apply_snapshot(bot: Bot, chat_id: int, state: dict, snapshot: dict) ->
     previous = state.get("run_status")
     if status in ("done", "cancelled") and previous == "running":
         note = "🏁 Прогон завершён." if status == "done" else "🛑 Прогон отменён."
-        await bot.send_message(chat_id, note)
+        await send_md(bot, chat_id, note)
     if status == "failed" and previous == "running":
-        await bot.send_message(
+        await send_md(bot,
             chat_id,
             "💥 Прогон упал (ошибка оркестратора). Подробности в run/console.log.",
         )
     if status == "running" and not snapshot.get("active") and previous == "running":
-        await bot.send_message(
+        await send_md(bot,
             chat_id,
             "⚠️ Оркестратор не активен, а статус всё ещё running. "
             "Возможно, прогон упал — спросите секретаря или посмотрите run/console.log.",
@@ -1169,13 +1345,16 @@ async def run_bot(token: str, chat_id: int) -> None:
             BotCommand(command="compact", description="пороги авто-сжатия контекста"),
             BotCommand(command="compactset", description="задать порог сжатия"),
             BotCommand(command="compactnow", description="сжать контекст роли"),
+            BotCommand(command="fallback", description="запасная модель"),
+            BotCommand(command="fallbackset", description="задать запасную модель"),
+            BotCommand(command="fallbackoff", description="снять запасную модель"),
             BotCommand(command="ask", description="спросить секретаря"),
         ]
     )
 
     asyncio.create_task(progress_loop(bot, chat_id))
     if PENDING_FILE.exists():
-        await bot.send_message(
+        await send_md(bot,
             chat_id,
             "Есть неприменённые изменения моделей — применю в безопасном окне.",
         )

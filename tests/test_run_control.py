@@ -1,6 +1,7 @@
 """Tests for run_control: active-run detection, start lock, cancellation."""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,12 @@ class RunControlTest(unittest.TestCase):
     def test_not_active_for_dead_pid(self) -> None:
         run_control.PID_FILE.write_text("99999999")
         self.assertFalse(run_control.is_active())
+
+    def test_own_pid_is_not_active_when_excluded(self) -> None:
+        run_control.PID_FILE.write_text(str(os.getpid()))
+        with mock.patch.object(run_control, "_pid_is_orchestrator", return_value=True):
+            self.assertTrue(run_control.is_active())
+            self.assertFalse(run_control.is_active(exclude_pid=os.getpid()))
 
     def test_empty_task_rejected(self) -> None:
         with self.assertRaises(run_control.RunError):

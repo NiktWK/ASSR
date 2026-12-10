@@ -329,6 +329,78 @@ class AssistantTest(unittest.TestCase):
             self.assertIn("порог", err)
             self.assertFalse(settings_file.exists())
 
+    def test_fallback_shows_state(self) -> None:
+        with mock.patch.object(settings, "fallback_model", return_value="anymodel/x"), \
+             mock.patch.object(settings, "fallback_after", return_value=300):
+            rc, out, _ = self.call("fallback")
+        self.assertEqual(rc, 0)
+        self.assertIn("anymodel/x", out)
+        self.assertIn("300", out)
+
+    def test_setfallback_ok(self) -> None:
+        with mock.patch.object(model_admin, "live_check", return_value=(True, "anymodel/x")), \
+             mock.patch.object(
+                 settings, "set_fallback",
+                 return_value={"model": "anymodel/x", "after": 300},
+             ) as setfb:
+            rc, out, _ = self.call(
+                "setfallback", "--model", "anymodel/x", "--after", "300"
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("записана", out)
+        setfb.assert_called_once_with("anymodel/x", 300)
+
+    def test_setfallback_per_profile(self) -> None:
+        with mock.patch.object(model_admin, "live_check", return_value=(True, "anymodel/x")), \
+             mock.patch.object(
+                 settings, "set_fallback",
+                 return_value={
+                     "model": "anymodel/global",
+                     "after": 300,
+                     "models": {"developer-build": "anymodel/x"},
+                 },
+             ) as setfb:
+            rc, out, _ = self.call(
+                "setfallback", "--target", "developer-build",
+                "--model", "anymodel/x", "--after", "300",
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("developer-build", out)
+        setfb.assert_called_once_with(
+            "anymodel/x", 300, profiles=["developer-build"]
+        )
+
+    def test_setfallback_off_all(self) -> None:
+        with mock.patch.object(
+            settings, "set_fallback",
+            return_value={"model": None, "after": 600, "models": {}},
+        ) as setfb:
+            rc, out, _ = self.call("setfallback", "--target", "all", "--model", "off")
+        self.assertEqual(rc, 0)
+        self.assertIn("все профили", out)
+        self.assertEqual(setfb.call_count, 2)
+        setfb.assert_any_call(None, None)
+        setfb.assert_any_call(None, None, profiles=list(model_admin.ROLE_PROFILES))
+
+    def test_setfallback_off(self) -> None:
+        with mock.patch.object(
+            settings, "set_fallback",
+            return_value={"model": None, "after": 600},
+        ) as setfb:
+            rc, out, _ = self.call("setfallback", "--model", "off")
+        self.assertEqual(rc, 0)
+        self.assertIn("снята", out)
+        setfb.assert_called_once_with(None, None)
+
+    def test_setfallback_rejects_bad_model(self) -> None:
+        rc, _, err = self.call("setfallback", "--model", "bad")
+        self.assertEqual(rc, 2)
+        self.assertIn("provider/model", err)
+        with mock.patch.object(model_admin, "live_check", return_value=(False, "нет модели")):
+            rc, _, err = self.call("setfallback", "--model", "anymodel/x")
+        self.assertEqual(rc, 2)
+        self.assertIn("не принята", err)
+
 
 if __name__ == "__main__":
     unittest.main()

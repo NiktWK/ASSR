@@ -314,6 +314,52 @@ def do_setcompact(conn, args) -> str:
     )
 
 
+def do_fallback(conn, args) -> str:
+    return model_admin.fallback_text()
+
+
+def _fallback_where(profiles: list[str]) -> str:
+    if profiles == ["global"]:
+        return "общая"
+    if profiles == list(model_admin.ROLE_PROFILES):
+        return "все профили"
+    return ", ".join(profiles)
+
+
+def do_setfallback(conn, args) -> str:
+    target = (args.target or "global").strip()
+    profiles = model_admin.expand_fallback_targets(target)
+    if not profiles:
+        raise Reject(f"неизвестная цель «{target}»")
+    model = (args.model or "").strip()
+    if not model:
+        raise Reject("нужен --model (provider/model; off — снять)")
+    where = _fallback_where(profiles)
+    if model.lower() in ("off", "none", "выкл"):
+        if profiles == ["global"]:
+            settings.set_fallback(None, args.after)
+        else:
+            if profiles == list(model_admin.ROLE_PROFILES):
+                settings.set_fallback(None, args.after)
+            settings.set_fallback(None, args.after, profiles=profiles)
+        return f"Запасная модель снята для: {where}."
+    if not team.parse_model_id(model):
+        raise Reject("модель должна быть в формате provider/model")
+    ok, detail = model_admin.live_check(model)
+    if not ok:
+        raise Reject(f"модель не принята: {detail}")
+    kwargs = {} if profiles == ["global"] else {"profiles": profiles}
+    try:
+        state = settings.set_fallback(model, args.after, **kwargs)
+    except ValueError as exc:
+        raise Reject(str(exc)) from None
+    return (
+        f"Запасная модель {model} записана ({detail}) для: {where}.\n"
+        f"Переключение: при ошибке или простое {state['after']} с; "
+        "после успешного хода следующий запрос снова на основной модели."
+    )
+
+
 def do_result(conn, args) -> str:
     if conn is None:
         return "Финального заключения контролёра пока нет."
@@ -343,6 +389,8 @@ def run(argv: list[str]) -> int:
             "setmodel",
             "compact",
             "setcompact",
+            "fallback",
+            "setfallback",
         ],
     )
     parser.add_argument("--limit", type=int)
@@ -352,6 +400,7 @@ def run(argv: list[str]) -> int:
     parser.add_argument("--target")
     parser.add_argument("--model")
     parser.add_argument("--tokens")
+    parser.add_argument("--after", type=int)
     args = parser.parse_args(argv)
 
     expected = secretary_session_id()
@@ -380,6 +429,8 @@ def run(argv: list[str]) -> int:
         "setmodel": do_setmodel,
         "compact": do_compact,
         "setcompact": do_setcompact,
+        "fallback": do_fallback,
+        "setfallback": do_setfallback,
     }
     handler = handlers[args.action]
 

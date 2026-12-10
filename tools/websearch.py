@@ -4,93 +4,138 @@
 Usage:
     python3 tools/websearch.py "запрос" [--count 8] [--json]
 
-Fetches the public Bing results page (no API key) and prints the top results.
-The researcher then opens useful pages with the built-in `webfetch` tool.
+Fetches the public DuckDuckGo HTML results page (no API key) and prints the
+top results. The researcher then opens useful pages with the built-in
+`webfetch` tool.
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import html
+import http.cookiejar
 import json
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-BLOCK_RE = re.compile(r'<li class="b_algo".*?</li>', re.S)
-TITLE_RE = re.compile(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.S)
-SNIPPET_RE = re.compile(r"<p[^>]*>(.*?)</p>", re.S)
+HEADERS = {
+    "User-Agent": UA,
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "identity",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Linux"',
+    "Referer": "https://duckduckgo.com/",
+}
+
+RESULT_RE = re.compile(
+    r'<div class="result results_links[^"]*web-result[^"]*">(.*?)<div class="clear">',
+    re.S,
+)
+TITLE_RE = re.compile(
+    r'(<a\b[^>]*\bclass="result__a"[^>]*>)(.*?)</a>', re.S
+)
+SNIPPET_RE = re.compile(
+    r'<a\b[^>]*\bclass="result__snippet"[^>]*>(.*?)</a>', re.S
+)
+HREF_RE = re.compile(r'href="([^"]+)"')
 TAG_RE = re.compile(r"<[^>]+>")
-BING_REDIRECT_RE = re.compile(r"[?&]u=a1([^&\"]+)")
+SPACE_RE = re.compile(r"\s+")
 
 
 def _clean(fragment: str) -> str:
-    return html.unescape(TAG_RE.sub("", fragment)).strip()
+    text = html.unescape(TAG_RE.sub("", fragment))
+    return SPACE_RE.sub(" ", text).strip()
 
 
-def _decode_bing_url(href: str) -> str:
-    """Bing wraps results as /ck/a?...&u=a1<base64url-of-url>. Unwrap it."""
+def _unwrap(href: str) -> str:
     href = html.unescape(href)
-    match = BING_REDIRECT_RE.search(href)
-    if not match:
-        return href
-    chunk = match.group(1)
-    chunk += "=" * (-len(chunk) % 4)
-    try:
-        return base64.urlsafe_b64decode(chunk).decode("utf-8", "replace")
-    except Exception:
-        return href
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urllib.parse.urlparse(href)
+    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg")
+        if target:
+            return target[0]
+    return href
 
 
 def parse_results(page: str, count: int = 8) -> list[dict]:
     results: list[dict] = []
     seen: set[str] = set()
-    for block in BLOCK_RE.findall(page):
-        if "b_ad" in block[:200]:
-            continue
+    for block in RESULT_RE.findall(page):
         title_match = TITLE_RE.search(block)
         if not title_match:
             continue
-        url = _decode_bing_url(title_match.group(1))
-        if not url.startswith(("http://", "https://")):
+        href_match = HREF_RE.search(title_match.group(1))
+        if not href_match:
             continue
-        if "bing.com" in url and "/ck/a" in url:
+        url = _unwrap(href_match.group(1))
+        if not url.startswith(("http://", "https://")):
             continue
         title = _clean(title_match.group(2))
         if not title or url in seen:
             continue
         snippet_match = SNIPPET_RE.search(block)
         snippet = _clean(snippet_match.group(1)) if snippet_match else ""
-        snippet = re.sub(r"\s+", " ", snippet)[:400]
         seen.add(url)
-        results.append({"title": title, "url": url, "snippet": snippet})
+        results.append(
+            {"title": title, "url": url, "snippet": snippet[:400]}
+        )
         if len(results) >= count:
             break
     return results
 
 
+def _fetch(query: str, timeout: float) -> str:
+    params = urllib.parse.urlencode({"q": query, "kl": "wt-wt"})
+    url = "https://html.duckduckgo.com/html/?" + params
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar)
+    )
+    request = urllib.request.Request(url, headers=HEADERS)
+    with opener.open(request, timeout=timeout) as response:
+        return response.read().decode("utf-8", "replace")
+
+
 def search(query: str, count: int = 8, timeout: float = 20.0) -> list[dict]:
-    params = urllib.parse.urlencode(
-        {"q": query, "count": str(max(count, 5)), "setlang": "ru", "form": "QBLH"}
-    )
-    request = urllib.request.Request(
-        "https://www.bing.com/search?" + params,
-        headers={
-            "User-Agent": UA,
-            "Accept-Language": "ru,en;q=0.8",
-            "Accept": "text/html,application/xhtml+xml",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
-    page = raw.decode("utf-8", "replace")
-    return parse_results(page, count=count)
+    last_error = ""
+    for attempt in range(2):
+        try:
+            page = _fetch(query, timeout)
+        except Exception as exc:
+            last_error = str(exc)
+            time.sleep(1.0)
+            continue
+        lowered = page.lower()
+        if "confirm this search" in lowered or "select all squares" in lowered:
+            last_error = "поисковик запросил проверку на робота"
+            time.sleep(1.5)
+            continue
+        results = parse_results(page, count=count)
+        if results:
+            return results
+        last_error = "результатов не найдено"
+    if last_error:
+        raise RuntimeError(last_error)
+    return []
 
 
 def main(argv: list[str]) -> int:
@@ -105,7 +150,7 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         results = search(query, count=max(1, min(args.count, 15)))
-    except Exception as exc:  # network is best-effort, report clearly
+    except Exception as exc:
         print(f"ОШИБКА поиска: {exc}", file=sys.stderr)
         return 1
     if not results:

@@ -67,6 +67,70 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.format_tokens(150_000), "150k")
         self.assertEqual(settings.format_tokens(200_000), "200k")
 
+    def test_fallback_defaults_off(self) -> None:
+        self.assertIsNone(settings.fallback_model())
+        self.assertEqual(settings.fallback_after(), 600)
+
+    def test_fallback_set_and_clear_keeps_timeout(self) -> None:
+        state = settings.set_fallback("anymodel/backup", 300)
+        self.assertEqual(
+            state,
+            {"model": "anymodel/backup", "after": 300, "models": {}},
+        )
+        self.assertEqual(settings.fallback_model(), "anymodel/backup")
+        self.assertEqual(settings.fallback_after(), 300)
+        settings.set_fallback(None)
+        self.assertIsNone(settings.fallback_model())
+        self.assertEqual(settings.fallback_after(), 300)
+
+    def test_per_profile_fallback_overrides_global(self) -> None:
+        settings.set_fallback("anymodel/global", 600)
+        settings.set_fallback(
+            "anymodel/dev", profiles=["developer-build", "tester-build"]
+        )
+        self.assertEqual(settings.fallback_for("developer-build"), "anymodel/dev")
+        self.assertEqual(settings.fallback_for("tester-build"), "anymodel/dev")
+        self.assertEqual(settings.fallback_for("controller-plan"), "anymodel/global")
+        self.assertEqual(
+            settings.fallback_overrides(),
+            {"developer-build": "anymodel/dev", "tester-build": "anymodel/dev"},
+        )
+        settings.set_fallback(None, profiles=["developer-build"])
+        self.assertEqual(settings.fallback_for("developer-build"), "anymodel/global")
+        self.assertEqual(settings.fallback_for("tester-build"), "anymodel/dev")
+
+    def test_per_profile_explicit_off(self) -> None:
+        settings.set_fallback("anymodel/global", 600)
+        settings.SETTINGS_FILE.write_text(
+            json.dumps(
+                {
+                    "fallback": {
+                        "model": "anymodel/global",
+                        "after": 600,
+                        "models": {"developer-build": "off"},
+                    }
+                }
+            ),
+            "utf-8",
+        )
+        self.assertIsNone(settings.fallback_for("developer-build"))
+        self.assertEqual(settings.fallback_for("tester-build"), "anymodel/global")
+
+    def test_fallback_rejects_bad_values(self) -> None:
+        with self.assertRaises(ValueError):
+            settings.set_fallback("backup")
+        with self.assertRaises(ValueError):
+            settings.set_fallback("anymodel/backup", 5)
+        with self.assertRaises(ValueError):
+            settings.set_fallback("anymodel/backup", "abc")
+        self.assertIsNone(settings.fallback_model())
+
+    def test_fallback_off_words(self) -> None:
+        settings.set_fallback("anymodel/backup", 120)
+        settings.set_fallback("off")
+        self.assertIsNone(settings.fallback_model())
+        self.assertEqual(settings.fallback_after(), 120)
+
 
 if __name__ == "__main__":
     unittest.main()

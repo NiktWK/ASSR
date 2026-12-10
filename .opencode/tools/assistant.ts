@@ -16,6 +16,8 @@ type Args = {
     | "setmodel"
     | "compact"
     | "setcompact"
+    | "fallback"
+    | "setfallback"
   limit?: number
   id?: string
   text?: string
@@ -23,6 +25,7 @@ type Args = {
   target?: string
   model?: string
   tokens?: number
+  after?: number
 }
 
 export default tool({
@@ -38,7 +41,9 @@ export default tool({
     "models (current agent models), " +
     "setmodel (target, model - change models on the operator's explicit request; live-checked and applied next turn / in a safe window), " +
     "compact (per-role context-compaction thresholds and current usage), " +
-    "setcompact (target, tokens - set the auto-compaction threshold; 0 disables it).",
+    "setcompact (target, tokens - set the auto-compaction threshold; 0 disables it), " +
+    "fallback (spare model and switch timeout), " +
+    "setfallback (target, model, after - spare model for one turn on error/stall; target=global|role|profile|all, model=off clears).",
   args: {
     action: tool.schema
       .enum([
@@ -56,6 +61,8 @@ export default tool({
         "setmodel",
         "compact",
         "setcompact",
+        "fallback",
+        "setfallback",
       ])
       .describe("Directive to execute"),
     limit: tool.schema.number().optional().describe("events: how many recent events (default 20, max 100)"),
@@ -65,12 +72,16 @@ export default tool({
     target: tool.schema
       .string()
       .optional()
-      .describe("setmodel: controller-plan … tester-build, secretary, role shorthand or all"),
-    model: tool.schema.string().optional().describe("setmodel: provider/model"),
+      .describe("setmodel: controller-plan … tester-build, secretary, role shorthand or all; setfallback: global, role, profile or all"),
+    model: tool.schema.string().optional().describe("setmodel: provider/model; setfallback: provider/model or off"),
     tokens: tool.schema
       .number()
       .optional()
       .describe("setcompact: token threshold (0 disables auto-compaction)"),
+    after: tool.schema
+      .number()
+      .optional()
+      .describe("setfallback: seconds without activity before switching (30…7200)"),
   },
   async execute(args, context) {
     const session = String((context as { sessionID?: string }).sessionID ?? "")
@@ -82,6 +93,7 @@ export default tool({
     if (args.target !== undefined) cmd.push("--target", String(args.target))
     if (args.model !== undefined) cmd.push("--model", String(args.model))
     if (args.tokens !== undefined) cmd.push("--tokens", String(Math.round(args.tokens)))
+    if (args.after !== undefined) cmd.push("--after", String(Math.round(args.after)))
     // Async spawn: spawnSync would block the server event loop and the tool would
     // then time out talking to that very server (health check, live sessions).
     const proc = Bun.spawn({ cmd, stdout: "pipe", stderr: "pipe" })

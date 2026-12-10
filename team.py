@@ -179,6 +179,47 @@ class OpenCode:
             return sig, now, False
         return signature, last_change, bool(stall_timeout and now - last_change > stall_timeout)
 
+    def _run_turn(self, session_id: str, body: dict, stall_timeout: int):
+        """One HTTP turn with a watchdog; raises OpenCodeError on stall or network error."""
+        path = f"/session/{quote(session_id, safe='')}/message"
+        holder: dict = {}
+
+        def worker() -> None:
+            try:
+                holder["result"] = self.request("POST", path, body)
+            except BaseException as exc:  # noqa: BLE001 - propagate to caller
+                holder["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        signature = None
+        last_change = time.time()
+        stalled = False
+        while thread.is_alive():
+            thread.join(3)
+            if not thread.is_alive():
+                break
+            try:
+                messages = self.messages(session_id)
+                sig = self._signature(messages)
+                busy = self._tools_running(messages)
+            except Exception:  # noqa: BLE001 - watchdog is best effort
+                sig = signature
+                busy = True  # cannot observe -> do not abort on a monitoring failure
+            signature, last_change, stalled = self._watchdog_step(
+                busy, sig, signature, last_change, time.time(), stall_timeout
+            )
+            if stalled:
+                self.abort(session_id)
+                break
+        if stalled:
+            raise OpenCodeError(
+                f"ход завис: нет активности {stall_timeout}s, сессия прервана"
+            )
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result")
+
     def prompt(
         self,
         session_id: str,
@@ -187,74 +228,49 @@ class OpenCode:
         attempts: int = 3,
         stall_timeout: int = 600,
         model: dict | None = None,
+        fallback_model: dict | None = None,
     ):
-        path = f"/session/{quote(session_id, safe='')}/message"
-        body: dict = {"agent": agent, "parts": [{"type": "text", "text": text}]}
-        if model:
-            body["model"] = model
+        """Run a turn; on failure retry once with ``fallback_model`` (this turn only)."""
+        models = [model]
+        if fallback_model and fallback_model != model:
+            models.append(fallback_model)
         last_error = None
-        for attempt in range(1, attempts + 1):
-            holder: dict = {}
-
-            def worker() -> None:
+        for model_index, current_model in enumerate(models):
+            is_fallback = model_index > 0
+            body: dict = {"agent": agent, "parts": [{"type": "text", "text": text}]}
+            if current_model:
+                body["model"] = current_model
+            for attempt in range(1, attempts + 1):
                 try:
-                    holder["result"] = self.request("POST", path, body)
-                except BaseException as exc:  # noqa: BLE001 - propagate to caller
-                    holder["error"] = exc
-
-            thread = threading.Thread(target=worker, daemon=True)
-            thread.start()
-            signature = None
-            last_change = time.time()
-            stalled = False
-            while thread.is_alive():
-                thread.join(3)
-                if not thread.is_alive():
-                    break
-                try:
-                    messages = self.messages(session_id)
-                    sig = self._signature(messages)
-                    busy = self._tools_running(messages)
-                except Exception:  # noqa: BLE001 - watchdog is best effort
-                    sig = signature
-                    busy = True  # cannot observe -> do not abort on a monitoring failure
-                signature, last_change, stalled = self._watchdog_step(
-                    busy, sig, signature, last_change, time.time(), stall_timeout
-                )
-                if stalled:
-                    self.abort(session_id)
-                    break
-            if stalled:
-                raise OpenCodeError(
-                    f"ход завис: нет активности {stall_timeout}s, сессия прервана"
-                )
-            if "error" in holder:
-                exc = holder["error"]
-                if isinstance(exc, OpenCodeError):
+                    result = self._run_turn(session_id, body, stall_timeout)
+                except OpenCodeError as exc:
                     last_error = exc
                     if (exc.retryable or exc.status in (429, 500, 502, 503)) and attempt < attempts:
                         time.sleep(5 * attempt)
                         continue
-                raise exc
-            result = holder.get("result")
-            info = (result or {}).get("info") or {}
-            error = info.get("error")
-            if not error:
-                return result
-            data = error.get("data") or {}
-            retryable = bool(
-                error.get("isRetryable")
-                or data.get("isRetryable")
-                or error.get("statusCode") in (429, 500, 502, 503)
-            )
-            last_error = OpenCodeError(
-                "ошибка провайдера: " + json.dumps(error, ensure_ascii=False)[:500]
-            )
-            if retryable and attempt < attempts:
-                delay = (data.get("responseHeaders") or {}).get("retry-after")
-                time.sleep(min(max(float(delay or 5), 5.0), 120.0))
-                continue
-            raise last_error
+                    if is_fallback:
+                        raise
+                    break
+                info = (result or {}).get("info") or {}
+                error = info.get("error")
+                if not error:
+                    return result
+                data = error.get("data") or {}
+                retryable = bool(
+                    error.get("isRetryable")
+                    or data.get("isRetryable")
+                    or error.get("statusCode") in (429, 500, 502, 503)
+                )
+                last_error = OpenCodeError(
+                    "ошибка провайдера: " + json.dumps(error, ensure_ascii=False)[:500]
+                )
+                if retryable and attempt < attempts:
+                    delay = (data.get("responseHeaders") or {}).get("retry-after")
+                    time.sleep(min(max(float(delay or 5), 5.0), 120.0))
+                    continue
+                if is_fallback:
+                    raise last_error
+                break
         raise last_error or OpenCodeError("неизвестная ошибка провайдера")
 
     def messages(self, session_id: str):
@@ -732,10 +748,19 @@ class Orchestrator:
         self.chat(role, "ПРОМПТ", agent, message)
         before = self.last_event_id()
         model = agent_profile_model(agent)
+        fallback = parse_model_id(settings.fallback_for(agent))
+        if fallback == model:
+            fallback = None
+        stall_timeout = settings.fallback_after() if fallback else 600
         attempts = 4
         for attempt in range(1, attempts + 1):
+            prompt_kwargs = {"model": model, "stall_timeout": stall_timeout}
+            if fallback:
+                prompt_kwargs["fallback_model"] = fallback
             try:
-                result = self.client.prompt(self.sessions[role], agent, message, model=model)
+                result = self.client.prompt(
+                    self.sessions[role], agent, message, **prompt_kwargs
+                )
                 break
             except OpenCodeError as exc:
                 self.log(f"✗ {agent}: {exc}")
@@ -747,6 +772,15 @@ class Orchestrator:
                     raise
                 self.log(f"↻ {agent}: повтор хода после сбоя ({prompt_time})")
                 time.sleep(min(5 * attempt, 30))
+        info = (result or {}).get("info") or {}
+        used = None
+        if info.get("providerID") and info.get("modelID"):
+            used = {"providerID": info["providerID"], "modelID": info["modelID"]}
+        if fallback and used == fallback and used != model:
+            self.log(
+                f"↻ {agent}: ответила запасная модель "
+                f"{fallback['providerID']}/{fallback['modelID']}"
+            )
         text = extract_text(result)
         self.chat(role, "ОТВЕТ", agent, text or "(пустой текстовый ответ; см. инструменты в сессии)")
         self.log(f"← {agent}: {short(text) if text else '(ответ без текста)'}")
@@ -1280,7 +1314,7 @@ def new_run_blocker(fresh: bool) -> str | None:
     """A reason to refuse starting a new run, or None when it is allowed."""
     import run_control
 
-    if run_control.is_active():
+    if run_control.is_active(exclude_pid=os.getpid()):
         return (
             "прогон уже выполняется — сначала отмените его (team.py cancel) "
             "или дождитесь завершения"

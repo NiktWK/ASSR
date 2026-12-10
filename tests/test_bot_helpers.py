@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import model_admin
+import settings
 import team
 import team_db
 import tg_bot
@@ -106,6 +107,25 @@ class ConfigWriteTest(unittest.TestCase):
         self.assertIn("anymodel/glm-5.3", text)
 
 
+class FallbackTextTest(unittest.TestCase):
+    def test_off_and_on(self) -> None:
+        with mock.patch.object(settings, "fallback_model", return_value=None), \
+             mock.patch.object(settings, "fallback_after", return_value=600), \
+             mock.patch.object(settings, "fallback_overrides", return_value={}):
+            self.assertIn("не задана", tg_bot.fallback_text())
+        with mock.patch.object(settings, "fallback_model", return_value="anymodel/backup"), \
+             mock.patch.object(settings, "fallback_after", return_value=300), \
+             mock.patch.object(
+                 settings, "fallback_overrides",
+                 return_value={"developer-build": "anymodel/dev"},
+             ):
+            text = tg_bot.fallback_text()
+        self.assertIn("anymodel/backup", text)
+        self.assertIn("300", text)
+        self.assertIn("developer-build", text)
+        self.assertIn("anymodel/dev", text)
+
+
 class PendingTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="pending-"))
@@ -159,8 +179,14 @@ class FakeBot:
     def __init__(self) -> None:
         self.sent: list[str] = []
 
-    async def send_message(self, chat_id: int, text: str) -> None:
+    async def send_message(self, chat_id: int, text: str, **kwargs) -> "FakeMessage":
         self.sent.append(text)
+        return FakeMessage(len(self.sent))
+
+
+class FakeMessage:
+    def __init__(self, message_id: int = 1) -> None:
+        self.message_id = message_id
 
 
 class ApplyWorkerTest(unittest.TestCase):
@@ -206,6 +232,46 @@ class SplitTextTest(unittest.TestCase):
 
     def test_empty_text(self) -> None:
         self.assertEqual(tg_bot.split_text(""), ["(пусто)"])
+
+
+class MarkdownToHtmlTest(unittest.TestCase):
+    def test_bold_italic_strike(self) -> None:
+        self.assertEqual(
+            tg_bot.md_to_html("**жирный**, *курсив*, ~~зачёркнутый~~"),
+            "<b>жирный</b>, <i>курсив</i>, <s>зачёркнутый</s>",
+        )
+
+    def test_snake_case_is_not_italicized(self) -> None:
+        self.assertEqual(
+            tg_bot.md_to_html("report_for_human.md и control_dt"),
+            "report_for_human.md и control_dt",
+        )
+
+    def test_glob_patterns_are_not_bolded(self) -> None:
+        self.assertEqual(
+            tg_bot.md_to_html("маска **/workspace/** и **/*.py"),
+            "маска **/workspace/** и **/*.py",
+        )
+
+    def test_code_is_protected(self) -> None:
+        out = tg_bot.md_to_html("`a_b * c`\n```python\nx = 1 * 2\n```")
+        self.assertIn("<code>a_b * c</code>", out)
+        self.assertIn("<pre>x = 1 * 2</pre>", out)
+
+    def test_link_and_html_escaped(self) -> None:
+        out = tg_bot.md_to_html("[сайт](https://example.com/?a=1&b=2) <тег>")
+        self.assertIn('<a href="https://example.com/?a=1&amp;b=2">сайт</a>', out)
+        self.assertIn("&lt;тег&gt;", out)
+
+    def test_heading_bullets_blockquote(self) -> None:
+        out = tg_bot.md_to_html("## Заголовок\n- пункт\n* второй\n> цитата")
+        self.assertEqual(
+            out,
+            "<b>Заголовок</b>\n• пункт\n• второй\n<blockquote>цитата</blockquote>",
+        )
+
+    def test_empty(self) -> None:
+        self.assertEqual(tg_bot.md_to_html(""), "")
 
 
 class EventLineTest(unittest.TestCase):
@@ -329,3 +395,34 @@ class AnswerHumanTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class DeliverTest(unittest.TestCase):
+    def test_send_md_uses_html_and_returns_message(self) -> None:
+        bot = FakeBot()
+        sent = asyncio.run(tg_bot.send_md(bot, 1, "**жирный**"))
+        self.assertEqual(bot.sent, ["<b>жирный</b>"])
+        self.assertEqual(sent.message_id, 1)
+
+    def test_send_md_falls_back_to_plain_on_bad_html(self) -> None:
+        class PickyBot:
+            def __init__(self) -> None:
+                self.sent: list[tuple[str, dict]] = []
+
+            async def send_message(self, chat_id: int, text: str, **kwargs):
+                self.sent.append((text, kwargs))
+                if kwargs.get("parse_mode"):
+                    raise tg_bot.TelegramBadRequest(method=None, message="can't parse")
+                return FakeMessage(len(self.sent))
+
+        bot = PickyBot()
+        asyncio.run(tg_bot.send_md(bot, 1, "**жирный**"))
+        self.assertEqual(len(bot.sent), 2)
+        self.assertEqual(bot.sent[0], ("<b>жирный</b>", {"parse_mode": "HTML"}))
+        self.assertEqual(bot.sent[1], ("**жирный**", {}))
+
+    def test_send_md_splits_long_text(self) -> None:
+        bot = FakeBot()
+        text = "\n".join(f"строка {i}" for i in range(1500))
+        asyncio.run(tg_bot.send_md(bot, 1, text))
+        self.assertGreater(len(bot.sent), 1)
+        self.assertTrue(all(len(chunk) <= tg_bot.HTML_SPLIT for chunk in bot.sent))

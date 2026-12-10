@@ -116,7 +116,7 @@
     "developer-build": {
       "mode": "primary",
       "description": "Разработчик: код и unit-тесты (BUILD)",
-      "model": "anymodel/ds/deepseek-v4.1-flash",
+      "model": "anymodel/am/nemotron-3-ultra-550b-a55b",
       "prompt": "{file:./prompts/developer-build.md}",
       "permission": {
         "*": "deny",

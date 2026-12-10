@@ -74,9 +74,19 @@ def _pid_is_orchestrator(pid: int) -> bool:
     return "team.py" in cmdline and "run" in cmdline
 
 
-def is_active() -> bool:
+def is_active(exclude_pid: int | None = None) -> bool:
+    """Whether an orchestrator process is running.
+
+    `exclude_pid` lets a freshly started orchestrator ignore its own pid: it
+    writes PID_FILE before asking whether a run is already active, so without
+    the exclusion it would block itself and exit with code 1.
+    """
     pid = _pid()
-    return bool(pid and pid > 0 and _pid_is_orchestrator(pid))
+    if pid is None or pid <= 0:
+        return False
+    if exclude_pid is not None and pid == exclude_pid:
+        return False
+    return _pid_is_orchestrator(pid)
 
 
 def run_tag() -> str:

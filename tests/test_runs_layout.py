@@ -148,8 +148,9 @@ class RunDirTest(unittest.TestCase):
         self.assertFalse(team.has_saved_run())
         team.POINTER_FILE.write_text("{}", "utf-8")
         self.assertTrue(team.has_saved_run())
-        with mock.patch("run_control.is_active", return_value=False):
+        with mock.patch("run_control.is_active", return_value=False) as active:
             self.assertIsNone(team.new_run_blocker(fresh=True))
+            active.assert_called_with(exclude_pid=os.getpid())
             self.assertIsNotNone(team.new_run_blocker(fresh=False))
         with mock.patch("run_control.is_active", return_value=True):
             self.assertIn("выполняется", team.new_run_blocker(fresh=True))
